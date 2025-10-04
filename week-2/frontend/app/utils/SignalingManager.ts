@@ -35,19 +35,22 @@ export class SignalingManager {
         }
         this.ws.onmessage = (event) => {
             const message = JSON.parse(event.data);
-            const type = message.data.e;
+            const incomingType = message.data.e;
+            // Normalize upstream event types to our internal callback keys
+            const type = incomingType === "bookTicker" ? "ticker" : incomingType;
             if (this.callbacks[type]) {
                 this.callbacks[type].forEach(({ callback }) => {
                     if (type === "ticker") {
+                        // Support both legacy {e: "ticker", c,h,l,v,V,s} and upstream {e: "bookTicker", a,b,s}
+                        const lastPrice = message.data.c ?? message.data.a ?? message.data.b;
                         const newTicker: Partial<Ticker> = {
-                            lastPrice: message.data.c,
+                            lastPrice,
                             high: message.data.h,
                             low: message.data.l,
                             volume: message.data.v,
                             quoteVolume: message.data.V,
                             symbol: message.data.s,
                         }
-                        console.log(newTicker);
                         callback(newTicker);
                    }
                    if (type === "depth") {

@@ -21,11 +21,12 @@ export const MarketBar = ({market}: {market: string}) => {
             trades: data?.trades ?? prevTicker?.trades ?? '',
             volume: data?.volume ?? prevTicker?.volume ?? '',
         })), `TICKER-${market}`);
-        SignalingManager.getInstance().sendMessage({"method":"SUBSCRIBE","params":[`ticker.${market}`]}	);
+        // Subscribe to upstream/proxy channel
+        SignalingManager.getInstance().sendMessage({"method":"SUBSCRIBE","params":[`bookTicker.${market}`]}	);
 
         return () => {
             SignalingManager.getInstance().deRegisterCallback("ticker", `TICKER-${market}`);
-            SignalingManager.getInstance().sendMessage({"method":"UNSUBSCRIBE","params":[`ticker.${market}`]}	);
+            SignalingManager.getInstance().sendMessage({"method":"UNSUBSCRIBE","params":[`bookTicker.${market}`]}	);
         }
     }, [market])
     // 

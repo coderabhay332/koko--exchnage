@@ -3,7 +3,7 @@ import { Orderbook } from "../trade/Orderbook";
 
 describe("Simple orders", () => {
     it("Empty orderbook should not be filled", () => {
-        const orderbook = new Orderbook("TATA", [], [], 0, 0);
+        const orderbook = new Orderbook("TATA", "INR", [], [], 0, 0);
         const order = {
             price: 1000,
             quantity: 1,
@@ -18,7 +18,7 @@ describe("Simple orders", () => {
     });
 
     it("Can be partially filled", () => {
-        const orderbook = new Orderbook("TATA", [{
+        const orderbook = new Orderbook("TATA", "INR", [{
             price: 1000,
             quantity: 1,
             orderId: "1",
@@ -42,7 +42,7 @@ describe("Simple orders", () => {
     });
 
     it("Can be partially filled", () => {
-        const orderbook = new Orderbook("TATA", [{
+        const orderbook = new Orderbook("TATA", "INR", [{
             price: 999,
             quantity: 1,
             orderId: "1",
@@ -78,7 +78,7 @@ describe("Simple orders", () => {
 
 describe("Self trade prevention", () => {
     it.todo("User cant self trade", () => { 
-        const orderbook = new Orderbook("TATA", [{
+        const orderbook = new Orderbook("TATA", "INR", [{
             price: 999,
             quantity: 1,
             orderId: "1",
@@ -114,7 +114,7 @@ describe("Self trade prevention", () => {
 describe("Precission errors are taken care of", () => {
     // This does succeed right now as well, but can be flaky based on how long the decimals are
     it.todo("Bid doesnt persist even with decimals", () => {
-        const orderbook = new Orderbook("TATA", [{
+        const orderbook = new Orderbook("TATA", "INR", [{
             price: 999,
             quantity: 0.551123,
             orderId: "1",

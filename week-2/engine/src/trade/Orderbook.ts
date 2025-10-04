@@ -21,16 +21,19 @@ export class Orderbook {
     bids: Order[];
     asks: Order[];
     baseAsset: string;
-    quoteAsset: string = BASE_CURRENCY;
+    quoteAsset: string;
     lastTradeId: number;
     currentPrice: number;
+    private depthCache: { bids: [string, string][], asks: [string, string][] } | null = null;
 
-    constructor(baseAsset: string, bids: Order[], asks: Order[], lastTradeId: number, currentPrice: number) {
+    constructor(baseAsset: string, quoteAsset: string, bids: Order[], asks: Order[], lastTradeId: number, currentPrice: number) {
         this.bids = bids;
         this.asks = asks;
         this.baseAsset = baseAsset;
+        this.quoteAsset = quoteAsset;
         this.lastTradeId = lastTradeId || 0;
-        this.currentPrice = currentPrice ||0;
+        this.currentPrice = currentPrice || 0;
+        this.depthCache = null; // Will be computed on first call
     }
 
     ticker() {
@@ -40,6 +43,7 @@ export class Orderbook {
     getSnapshot() {
         return {
             baseAsset: this.baseAsset,
+            quoteAsset: this.quoteAsset,
             bids: this.bids,
             asks: this.asks,
             lastTradeId: this.lastTradeId,
@@ -47,11 +51,13 @@ export class Orderbook {
         }
     }
 
-    //TODO: Add self trade prevention
     addOrder(order: Order): {
         executedQty: number,
         fills: Fill[]
     } {
+        // Invalidate depth cache when orderbook changes
+        this.depthCache = null;
+        
         if (order.side === "buy") {
             const {executedQty, fills} = this.matchBid(order); 
             order.filled = executedQty;
@@ -61,7 +67,8 @@ export class Orderbook {
                     fills
                 }
             }
-            this.bids.push(order);
+            // Insert bid in proper position (price descending, then FIFO)
+            this.insertBidOrder(order);
             return {
                 executedQty,
                 fills
@@ -75,7 +82,8 @@ export class Orderbook {
                     fills
                 }
             }
-            this.asks.push(order);
+            // Insert ask in proper position (price ascending, then FIFO)
+            this.insertAskOrder(order);
             return {
                 executedQty,
                 fills
@@ -83,30 +91,78 @@ export class Orderbook {
         }
     }
 
+    private insertBidOrder(order: Order) {
+        // Insert bid in descending price order (highest first), then FIFO
+        let insertIndex = this.bids.length;
+        for (let i = 0; i < this.bids.length; i++) {
+            if (this.bids[i].price < order.price) {
+                insertIndex = i;
+                break;
+            }
+        }
+        this.bids.splice(insertIndex, 0, order);
+    }
+
+    private insertAskOrder(order: Order) {
+        // Insert ask in ascending price order (lowest first), then FIFO
+        let insertIndex = this.asks.length;
+        for (let i = 0; i < this.asks.length; i++) {
+            if (this.asks[i].price > order.price) {
+                insertIndex = i;
+                break;
+            }
+        }
+        this.asks.splice(insertIndex, 0, order);
+    }
+
     matchBid(order: Order): {fills: Fill[], executedQty: number} {
         const fills: Fill[] = [];
         let executedQty = 0;
 
-        for (let i = 0; i < this.asks.length; i++) {
-            if (this.asks[i].price <= order.price && executedQty < order.quantity) {
-                const filledQty = Math.min((order.quantity - executedQty), this.asks[i].quantity);
-                executedQty += filledQty;
-                this.asks[i].filled += filledQty;
-                fills.push({
-                    price: this.asks[i].price.toString(),
-                    qty: filledQty,
-                    tradeId: this.lastTradeId++,
-                    otherUserId: this.asks[i].userId,
-                    markerOrderId: this.asks[i].orderId
-                });
+        // Sort asks by price (ascending) and then by time (FIFO)
+        const sortedAsks = [...this.asks].sort((a, b) => {
+            if (a.price !== b.price) {
+                return a.price - b.price; // Lower price first
+            }
+            // If same price, maintain original order (FIFO) - use orderId as tiebreaker
+            return a.orderId.localeCompare(b.orderId);
+        });
+
+        for (let i = 0; i < sortedAsks.length; i++) {
+            const askOrder = sortedAsks[i];
+            
+            // Skip fully filled orders
+            const askRemainingQty = askOrder.quantity - askOrder.filled;
+            if (askRemainingQty <= 0) {
+                continue;
+            }
+            
+            // Check if we can match (ask price <= bid price)
+            if (askOrder.price <= order.price && executedQty < order.quantity) {
+                const bidRemainingQty = order.quantity - executedQty;
+                const filledQty = Math.min(bidRemainingQty, askRemainingQty);
+                
+                if (filledQty > 0) {
+                    executedQty += filledQty;
+                    askOrder.filled += filledQty;
+                    fills.push({
+                        price: askOrder.price.toString(),
+                        qty: filledQty,
+                        tradeId: this.lastTradeId++,
+                        otherUserId: askOrder.userId,
+                        markerOrderId: askOrder.orderId
+                    });
+                }
             }
         }
-        for (let i = 0; i < this.asks.length; i++) {
+
+        // Remove fully filled ask orders
+        for (let i = this.asks.length - 1; i >= 0; i--) {
             if (this.asks[i].filled === this.asks[i].quantity) {
                 this.asks.splice(i, 1);
-                i--;
             }
         }
+
         return {
             fills,
             executedQty
@@ -117,34 +173,62 @@ export class Orderbook {
         const fills: Fill[] = [];
         let executedQty = 0;
         
-        for (let i = 0; i < this.bids.length; i++) {
-            if (this.bids[i].price >= order.price && executedQty < order.quantity) {
-                const amountRemaining = Math.min(order.quantity - executedQty, this.bids[i].quantity);
-                executedQty += amountRemaining;
-                this.bids[i].filled += amountRemaining;
-                fills.push({
-                    price: this.bids[i].price.toString(),
-                    qty: amountRemaining,
-                    tradeId: this.lastTradeId++,
-                    otherUserId: this.bids[i].userId,
-                    markerOrderId: this.bids[i].orderId
-                });
+        // Sort bids by price (descending) and then by time (FIFO)
+        const sortedBids = [...this.bids].sort((a, b) => {
+            if (a.price !== b.price) {
+                return b.price - a.price; // Higher price first
+            }
+            // If same price, maintain original order (FIFO) - use orderId as tiebreaker
+            return a.orderId.localeCompare(b.orderId);
+        });
+
+        for (let i = 0; i < sortedBids.length; i++) {
+            const bidOrder = sortedBids[i];
+            
+            // Skip fully filled orders
+            const bidRemainingQty = bidOrder.quantity - bidOrder.filled;
+            if (bidRemainingQty <= 0) {
+                continue;
+            }
+            
+            // Check if we can match (bid price >= ask price)
+            if (bidOrder.price >= order.price && executedQty < order.quantity) {
+                const askRemainingQty = order.quantity - executedQty;
+                const filledQty = Math.min(askRemainingQty, bidRemainingQty);
+                
+                if (filledQty > 0) {
+                    executedQty += filledQty;
+                    bidOrder.filled += filledQty;
+                    fills.push({
+                        price: bidOrder.price.toString(),
+                        qty: filledQty,
+                        tradeId: this.lastTradeId++,
+                        otherUserId: bidOrder.userId,
+                        markerOrderId: bidOrder.orderId
+                    });
+                }
             }
         }
-        for (let i = 0; i < this.bids.length; i++) {
+
+        // Remove fully filled bid orders
+        for (let i = this.bids.length - 1; i >= 0; i--) {
             if (this.bids[i].filled === this.bids[i].quantity) {
                 this.bids.splice(i, 1);
-                i--;
             }
         }
+
         return {
             fills,
             executedQty
         };
     }
 
-    //TODO: Can you make this faster? Can you compute this during order matches?
     getDepth() {
+        // Return cached depth if available
+        if (this.depthCache) {
+            return this.depthCache;
+        }
+
         const bids: [string, string][] = [];
         const asks: [string, string][] = [];
 
@@ -153,28 +237,41 @@ export class Orderbook {
 
         for (let i = 0; i < this.bids.length; i++) {
             const order = this.bids[i];
-            if (!bidsObj[order.price]) {
-                bidsObj[order.price] = 0;
+            const remainingQuantity = order.quantity - order.filled;
+            if (remainingQuantity > 0) {
+                if (!bidsObj[order.price]) {
+                    bidsObj[order.price] = 0;
+                }
+                bidsObj[order.price] += remainingQuantity;
             }
-            bidsObj[order.price] += order.quantity;
         }
 
         for (let i = 0; i < this.asks.length; i++) {
             const order = this.asks[i];
-            if (!asksObj[order.price]) {
-                asksObj[order.price] = 0;
+            const remainingQuantity = order.quantity - order.filled;
+            if (remainingQuantity > 0) {
+                if (!asksObj[order.price]) {
+                    asksObj[order.price] = 0;
+                }
+                asksObj[order.price] += remainingQuantity;
             }
-            asksObj[order.price] += order.quantity;
         }
 
-        for (const price in bidsObj) {
+        // Sort bids by price (descending) and asks by price (ascending)
+        const sortedBidPrices = Object.keys(bidsObj).sort((a, b) => parseFloat(b) - parseFloat(a));
+        const sortedAskPrices = Object.keys(asksObj).sort((a, b) => parseFloat(a) - parseFloat(b));
+
+        for (const price of sortedBidPrices) {
             bids.push([price, bidsObj[price].toString()]);
         }
 
-        for (const price in asksObj) {
+        for (const price of sortedAskPrices) {
             asks.push([price, asksObj[price].toString()]);
         }
 
+        // Cache the result
+        this.depthCache = { bids, asks };
+        
         return {
             bids,
             asks
@@ -192,6 +289,8 @@ export class Orderbook {
         if (index !== -1) {
             const price = this.bids[index].price;
             this.bids.splice(index, 1);
+            // Invalidate depth cache when orderbook changes
+            this.depthCache = null;
             return price
         }
     }
@@ -201,6 +300,8 @@ export class Orderbook {
         if (index !== -1) {
             const price = this.asks[index].price;
             this.asks.splice(index, 1);
+            // Invalidate depth cache when orderbook changes
+            this.depthCache = null;
             return price
         }
     }

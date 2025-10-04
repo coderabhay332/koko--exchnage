@@ -1,11 +1,10 @@
-const { Client } = require('pg');
+import { Client } from 'pg';
+import dotenv from 'dotenv';
+dotenv.config();
+
 
 const client = new Client({
-    user: 'your_user',
-    host: 'localhost',
-    database: 'my_database',
-    password: 'your_password',
-    port: 5432,
+    connectionString: process.env.DATABASE_URL,
 });
 
 async function initializeDB() {

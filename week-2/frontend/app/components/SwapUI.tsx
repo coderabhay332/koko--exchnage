@@ -1,12 +1,113 @@
 "use client";
-import { useState } from "react";
+import { useState, useEffect } from "react";
+import { createOrder, getBalance } from "../utils/httpClient";
+import toast, { Toaster } from 'react-hot-toast';
 
 export function SwapUI({ market }: {market: string}) {
     const [amount, setAmount] = useState('');
     const [activeTab, setActiveTab] = useState('buy');
     const [type, setType] = useState('limit');
+    const [price, setPrice] = useState('');
+    const [quantity, setQuantity] = useState('');
+    const [balances, setBalances] = useState<{[key: string]: {available: number, locked: number}}>({});
+    const [loading, setLoading] = useState(false);
+    
+    // Parse market to get base and quote assets
+    const [baseAsset, quoteAsset] = market.split('_');
+    
+    // Get balance for a specific asset
+    const getAssetBalance = (asset: string) => {
+        const balance = balances[asset]?.available || 0;
+        console.log(`Balance for ${asset}:`, balance, 'Full balances:', balances);
+        return balance;
+    };
+    
+    // Fetch balances when component mounts or market changes
+    const fetchBalances = async () => {
+        try {
+            setLoading(true);
+            const userBalances = await getBalance('1'); // Hardcoded userId for now
+            console.log('Fetched balances:', userBalances);
+            setBalances(userBalances);
+        } catch (error) {
+            console.error('Error fetching balances:', error);
+            toast.error('Failed to fetch balances');
+        } finally {
+            setLoading(false);
+        }
+    };
+
+    useEffect(() => {
+        // Reset form when market changes
+        setAmount('');
+        setPrice('');
+        setQuantity('');
+        // Fetch balances when market changes
+        fetchBalances();
+    }, [market]);
+
+    const handlePlaceOrder = async () => {
+        if (!price || !quantity || Number(price) <= 0 || Number(quantity) <= 0) {
+            toast.error('Please enter valid price and quantity');
+            return;
+        }
+
+        // Check if user has sufficient balance
+        const requiredBalance = activeTab === 'buy' 
+            ? Number(price) * Number(quantity) // Need quote asset for buy
+            : Number(quantity); // Need base asset for sell
+        
+        const availableBalance = activeTab === 'buy' 
+            ? getAssetBalance(quoteAsset)
+            : getAssetBalance(baseAsset);
+
+        if (requiredBalance > availableBalance) {
+            toast.error(`Insufficient ${activeTab === 'buy' ? quoteAsset : baseAsset} balance`);
+            return;
+        }
+
+        try {
+            const orderData = {
+                market: market,
+                price: price,
+                quantity: quantity,
+                side: activeTab as 'buy' | 'sell',
+                userId: '1' // Hardcoded for now, should come from auth
+            };
+
+            toast.loading('Placing order...', { id: 'order' });
+            const response = await createOrder(orderData);
+            console.log('Order placed:', response);
+            
+            // Check if order was successful
+            if (response.orderId && response.orderId !== '') {
+                toast.success(`${activeTab === 'buy' ? 'Buy' : 'Sell'} order placed successfully!`, { id: 'order' });
+                // Reset form after successful order
+                setPrice('');
+                setQuantity('');
+                // Refresh balances after successful order
+                await fetchBalances();
+            } else {
+                toast.error('Order failed to place. Please try again.', { id: 'order' });
+            }
+        } catch (error) {
+            console.error('Error placing order:', error);
+            toast.error('Failed to place order. Please try again.', { id: 'order' });
+        }
+    };
 
     return <div>
+        <Toaster 
+            position="top-right"
+            toastOptions={{
+                duration: 4000,
+                style: {
+                    background: '#1a1a1a',
+                    color: '#fff',
+                    border: '1px solid #333',
+                },
+            }}
+        />
         <div className="flex flex-col">
             <div className="flex flex-row h-[60px]">
                 <BuyButton activeTab={activeTab} setActiveTab={setActiveTab} />
@@ -24,7 +125,12 @@ export function SwapUI({ market }: {market: string}) {
                         <div className="flex flex-col gap-3">
                             <div className="flex items-center justify-between flex-row">
                                 <p className="text-xs font-normal text-baseTextMedEmphasis">Available Balance</p>
-                                <p className="font-medium text-xs text-baseTextHighEmphasis">36.94 USDC</p>
+                                <p className="font-medium text-xs text-baseTextHighEmphasis">
+                                    {activeTab === 'buy' 
+                                        ? `${getAssetBalance(quoteAsset).toFixed(2)} ${quoteAsset}`
+                                        : `${getAssetBalance(baseAsset).toFixed(2)} ${baseAsset}`
+                                    }
+                                </p>
                             </div>
                         </div>
                         <div className="flex flex-col gap-2">
@@ -32,10 +138,17 @@ export function SwapUI({ market }: {market: string}) {
                                 Price
                             </p>
                             <div className="flex flex-col relative">
-                                <input step="0.01" placeholder="0" className="h-12 rounded-lg border-2 border-solid border-baseBorderLight bg-[var(--background)] pr-12 text-right text-2xl leading-9 text-[$text] placeholder-baseTextMedEmphasis ring-0 transition focus:border-accentBlue focus:ring-0" type="text" value="134.38" />
+                                <input 
+                                    step="0.01" 
+                                    placeholder="0" 
+                                    className="h-12 rounded-lg border-2 border-solid border-baseBorderLight bg-[var(--background)] pr-12 text-right text-2xl leading-9 text-[$text] placeholder-baseTextMedEmphasis ring-0 transition focus:border-accentBlue focus:ring-0" 
+                                    type="text" 
+                                    value={price}
+                                    onChange={(e) => setPrice(e.target.value)}
+                                />
                                 <div className="flex flex-row absolute right-1 top-1 p-2">
                                     <div className="relative">
-                                        <img src="/usdc.webp" className="w-6 h-6" />
+                                        <img src={`/${quoteAsset.toLowerCase()}.webp`} className="w-6 h-6" />
                                     </div>
                                 </div>
                             </div>
@@ -46,32 +159,62 @@ export function SwapUI({ market }: {market: string}) {
                             Quantity
                         </p>
                         <div className="flex flex-col relative">
-                            <input step="0.01" placeholder="0" className="h-12 rounded-lg border-2 border-solid border-baseBorderLight bg-[var(--background)] pr-12 text-right text-2xl leading-9 text-[$text] placeholder-baseTextMedEmphasis ring-0 transition focus:border-accentBlue focus:ring-0" type="text" value="123" />
+                            <input 
+                                step="0.01" 
+                                placeholder="0" 
+                                className="h-12 rounded-lg border-2 border-solid border-baseBorderLight bg-[var(--background)] pr-12 text-right text-2xl leading-9 text-[$text] placeholder-baseTextMedEmphasis ring-0 transition focus:border-accentBlue focus:ring-0" 
+                                type="text" 
+                                value={quantity}
+                                onChange={(e) => setQuantity(e.target.value)}
+                            />
                             <div className="flex flex-row absolute right-1 top-1 p-2">
                                 <div className="relative">
-                                    <img src="/sol.webp" className="w-6 h-6" />
+                                    <img src={`/${baseAsset.toLowerCase()}.webp`} className="w-6 h-6" />
                                 </div>
                             </div>
                         </div>
                         <div className="flex justify-end flex-row">
-                            <p className="font-medium pr-2 text-xs text-baseTextMedEmphasis">≈ 0.00 USDC</p>
+                            <p className="font-medium pr-2 text-xs text-baseTextMedEmphasis">≈ {(Number(price || 0) * Number(quantity || 0)).toFixed(2)} {quoteAsset}</p>
                         </div>
                         <div className="flex justify-center flex-row mt-2 gap-3">
-                            <div className="flex items-center justify-center flex-row rounded-full px-[16px] py-[6px] text-xs cursor-pointer bg-baseBackgroundL2 hover:bg-baseBackgroundL3">
+                            <div 
+                                className="flex items-center justify-center flex-row rounded-full px-[16px] py-[6px] text-xs cursor-pointer bg-baseBackgroundL2 hover:bg-baseBackgroundL3"
+                                onClick={() => setQuantity((getAssetBalance(baseAsset) * 0.25).toString())}
+                            >
                                 25%
                             </div>
-                            <div className="flex items-center justify-center flex-row rounded-full px-[16px] py-[6px] text-xs cursor-pointer bg-baseBackgroundL2 hover:bg-baseBackgroundL3">
+                            <div 
+                                className="flex items-center justify-center flex-row rounded-full px-[16px] py-[6px] text-xs cursor-pointer bg-baseBackgroundL2 hover:bg-baseBackgroundL3"
+                                onClick={() => setQuantity((getAssetBalance(baseAsset) * 0.5).toString())}
+                            >
                                 50%
                             </div>
-                            <div className="flex items-center justify-center flex-row rounded-full px-[16px] py-[6px] text-xs cursor-pointer bg-baseBackgroundL2 hover:bg-baseBackgroundL3">
+                            <div 
+                                className="flex items-center justify-center flex-row rounded-full px-[16px] py-[6px] text-xs cursor-pointer bg-baseBackgroundL2 hover:bg-baseBackgroundL3"
+                                onClick={() => setQuantity((getAssetBalance(baseAsset) * 0.75).toString())}
+                            >
                                 75%
                             </div>
-                            <div className="flex items-center justify-center flex-row rounded-full px-[16px] py-[6px] text-xs cursor-pointer bg-baseBackgroundL2 hover:bg-baseBackgroundL3">
+                            <div 
+                                className="flex items-center justify-center flex-row rounded-full px-[16px] py-[6px] text-xs cursor-pointer bg-baseBackgroundL2 hover:bg-baseBackgroundL3"
+                                onClick={() => setQuantity(getAssetBalance(baseAsset).toString())}
+                            >
                                 Max
                             </div>
                         </div>
                     </div>
-                    <button type="button" className="font-semibold  focus:ring-blue-200 focus:none focus:outline-none text-center h-12 rounded-xl text-base px-4 py-2 my-4 bg-greenPrimaryButtonBackground text-greenPrimaryButtonText active:scale-98" data-rac="">Buy</button>
+                    <button 
+                        type="button" 
+                        className={`font-semibold focus:ring-blue-200 focus:none focus:outline-none text-center h-12 rounded-xl text-base px-4 py-2 my-4 active:scale-98 ${
+                            activeTab === 'buy' 
+                                ? 'bg-greenPrimaryButtonBackground text-greenPrimaryButtonText' 
+                                : 'bg-redPrimaryButtonBackground text-redPrimaryButtonText'
+                        }`}
+                        onClick={handlePlaceOrder}
+                        disabled={!price || !quantity || Number(price) <= 0 || Number(quantity) <= 0 || loading}
+                    >
+                        {loading ? 'Loading...' : `${activeTab === 'buy' ? 'Buy' : 'Sell'} ${baseAsset}`}
+                    </button>
                     <div className="flex justify-between flex-row mt-1">
                         <div className="flex flex-row gap-2">
                             <div className="flex items-center">

@@ -1,18 +1,13 @@
 import fs from "fs";
 import { RedisManager } from "../RedisManager";
 import { ORDER_UPDATE, TRADE_ADDED } from "../types/index";
-import { CANCEL_ORDER, CREATE_ORDER, GET_DEPTH, GET_OPEN_ORDERS, MessageFromApi, ON_RAMP } from "../types/fromApi";
+import { CANCEL_ORDER, CREATE_ORDER, GET_DEPTH, GET_OPEN_ORDERS, GET_BALANCE, MessageFromApi, ON_RAMP } from "../types/fromApi";
+import { MessageToApi } from "../types/toApi";
 import { Fill, Order, Orderbook } from "./Orderbook";
+import { UserBalance } from "../shared-types";
+import { Decimal, multiply, add, subtract } from "../utils/decimal";
 
-//TODO: Avoid floats everywhere, use a decimal similar to the PayTM project for every currency
 export const BASE_CURRENCY = "INR";
-
-interface UserBalance {
-    [key: string]: {
-        available: number;
-        locked: number;
-    }
-}
 
 export class Engine {
     private orderbooks: Orderbook[] = [];
@@ -30,10 +25,17 @@ export class Engine {
 
         if (snapshot) {
             const snapshotSnapshot = JSON.parse(snapshot.toString());
-            this.orderbooks = snapshotSnapshot.orderbooks.map((o: any) => new Orderbook(o.baseAsset, o.bids, o.asks, o.lastTradeId, o.currentPrice));
+            this.orderbooks = snapshotSnapshot.orderbooks.map((o: any) => new Orderbook(o.baseAsset, o.quoteAsset, o.bids, o.asks, o.lastTradeId, o.currentPrice));
             this.balances = new Map(snapshotSnapshot.balances);
         } else {
-            this.orderbooks = [new Orderbook(`TATA`, [], [], 0, 0)];
+            // Initialize with common trading pairs
+            this.orderbooks = [
+                new Orderbook("SOL", "USDC", [], [], 0, 0),
+                new Orderbook("BTC", "USDC", [], [], 0, 0),
+                new Orderbook("ETH", "USDC", [], [], 0, 0),
+                new Orderbook("JUP", "USDC", [], [], 0, 0),
+                new Orderbook("TATA", "INR", [], [], 0, 0)
+            ];
             this.setBaseBalances();
         }
         setInterval(() => {
@@ -78,11 +80,8 @@ export class Engine {
                 try {
                     const orderId = message.data.orderId;
                     const cancelMarket = message.data.market;
-                    const cancelOrderbook = this.orderbooks.find(o => o.ticker() === cancelMarket);
-                    const quoteAsset = cancelMarket.split("_")[1];
-                    if (!cancelOrderbook) {
-                        throw new Error("No orderbook found");
-                    }
+                    const cancelOrderbook = this.getOrCreateOrderbook(cancelMarket);
+                    const [baseAsset, quoteAsset] = cancelMarket.split("_");
 
                     const order = cancelOrderbook.asks.find(o => o.orderId === orderId) || cancelOrderbook.bids.find(o => o.orderId === orderId);
                     if (!order) {
@@ -92,21 +91,24 @@ export class Engine {
 
                     if (order.side === "buy") {
                         const price = cancelOrderbook.cancelBid(order)
-                        const leftQuantity = (order.quantity - order.filled) * order.price;
-                        //@ts-ignore
-                        this.balances.get(order.userId)[BASE_CURRENCY].available += leftQuantity;
-                        //@ts-ignore
-                        this.balances.get(order.userId)[BASE_CURRENCY].locked -= leftQuantity;
+                        const leftQuantity = order.quantity - order.filled;
+                        const leftValue = leftQuantity * order.price;
+                        const userBalance = this.balances.get(order.userId);
+                        if (userBalance) {
+                            userBalance[quoteAsset].available += leftValue;
+                            userBalance[quoteAsset].locked -= leftValue;
+                        }
                         if (price) {
                             this.sendUpdatedDepthAt(price.toString(), cancelMarket);
                         }
                     } else {
                         const price = cancelOrderbook.cancelAsk(order)
                         const leftQuantity = order.quantity - order.filled;
-                        //@ts-ignore
-                        this.balances.get(order.userId)[quoteAsset].available += leftQuantity;
-                        //@ts-ignore
-                        this.balances.get(order.userId)[quoteAsset].locked -= leftQuantity;
+                        const userBalance = this.balances.get(order.userId);
+                        if (userBalance) {
+                            userBalance[baseAsset].available += leftQuantity;
+                            userBalance[baseAsset].locked -= leftQuantity;
+                        }
                         if (price) {
                             this.sendUpdatedDepthAt(price.toString(), cancelMarket);
                         }
@@ -128,10 +130,7 @@ export class Engine {
                 break;
             case GET_OPEN_ORDERS:
                 try {
-                    const openOrderbook = this.orderbooks.find(o => o.ticker() === message.data.market);
-                    if (!openOrderbook) {
-                        throw new Error("No orderbook found");
-                    }
+                    const openOrderbook = this.getOrCreateOrderbook(message.data.market);
                     const openOrders = openOrderbook.getOpenOrders(message.data.userId);
 
                     RedisManager.getInstance().sendToApi(clientId, {
@@ -150,10 +149,7 @@ export class Engine {
             case GET_DEPTH:
                 try {
                     const market = message.data.market;
-                    const orderbook = this.orderbooks.find(o => o.ticker() === market);
-                    if (!orderbook) {
-                        throw new Error("No orderbook found");
-                    }
+                    const orderbook = this.getOrCreateOrderbook(market);
                     RedisManager.getInstance().sendToApi(clientId, {
                         type: "DEPTH",
                         payload: orderbook.getDepth()
@@ -169,6 +165,29 @@ export class Engine {
                     });
                 }
                 break;
+            case GET_BALANCE:
+                try {
+                    const userId = message.data.userId;
+                    let userBalance = this.balances.get(userId);
+                    
+                    // Initialize user with default balances if they don't exist
+                    if (!userBalance) {
+                        this.initializeUserBalances(userId);
+                        userBalance = this.balances.get(userId);
+                    }
+                    
+                    RedisManager.getInstance().sendToApi(clientId, {
+                        type: "BALANCE",
+                        payload: userBalance || {}
+                    } as MessageToApi);
+                } catch (e) {
+                    console.log("Error getting balance:", e);
+                    RedisManager.getInstance().sendToApi(clientId, {
+                        type: "BALANCE",
+                        payload: {}
+                    } as MessageToApi);
+                }
+                break;
         }
     }
 
@@ -176,15 +195,25 @@ export class Engine {
         this.orderbooks.push(orderbook);
     }
 
+    getOrCreateOrderbook(market: string): Orderbook {
+        let orderbook = this.orderbooks.find(o => o.ticker() === market);
+        if (!orderbook) {
+            const [baseAsset, quoteAsset] = market.split("_");
+            if (!baseAsset || !quoteAsset) {
+                throw new Error(`Invalid market format: ${market}. Expected format: BASE_QUOTE`);
+            }
+            orderbook = new Orderbook(baseAsset, quoteAsset, [], [], 0, 0);
+            this.orderbooks.push(orderbook);
+            console.log(`Created new orderbook for market: ${market}`);
+        }
+        return orderbook;
+    }
+
     createOrder(market: string, price: string, quantity: string, side: "buy" | "sell", userId: string) {
 
-        const orderbook = this.orderbooks.find(o => o.ticker() === market)
+        const orderbook = this.getOrCreateOrderbook(market);
         const baseAsset = market.split("_")[0];
         const quoteAsset = market.split("_")[1];
-
-        if (!orderbook) {
-            throw new Error("No orderbook found");
-        }
 
         this.checkAndLockFunds(baseAsset, quoteAsset, side, userId, quoteAsset, price, quantity);
 
@@ -238,7 +267,7 @@ export class Engine {
                 data: {
                     market: market,
                     id: fill.tradeId.toString(),
-                    isBuyerMaker: fill.otherUserId === userId, // TODO: Is this right?
+                    isBuyerMaker: false, // The current user is always the taker, the other user is the maker
                     price: fill.price,
                     quantity: fill.qty.toString(),
                     quoteQuantity: (fill.qty * Number(fill.price)).toString(),
@@ -255,7 +284,7 @@ export class Engine {
                 data: {
                     e: "trade",
                     t: fill.tradeId,
-                    m: fill.otherUserId === userId, // TODO: Is this right?
+                    m: false, // The current user is always the taker, the other user is the maker
                     p: fill.price,
                     q: fill.qty.toString(),
                     s: market,
@@ -265,10 +294,7 @@ export class Engine {
     }
 
     sendUpdatedDepthAt(price: string, market: string) {
-        const orderbook = this.orderbooks.find(o => o.ticker() === market);
-        if (!orderbook) {
-            return;
-        }
+        const orderbook = this.getOrCreateOrderbook(market);
         const depth = orderbook.getDepth();
         const updatedBids = depth?.bids.filter(x => x[0] === price);
         const updatedAsks = depth?.asks.filter(x => x[0] === price);
@@ -284,99 +310,137 @@ export class Engine {
     }
 
     publisWsDepthUpdates(fills: Fill[], price: string, side: "buy" | "sell", market: string) {
-        const orderbook = this.orderbooks.find(o => o.ticker() === market);
-        if (!orderbook) {
-            return;
-        }
+        const orderbook = this.getOrCreateOrderbook(market);
         const depth = orderbook.getDepth();
-        if (side === "buy") {
-            const updatedAsks = depth?.asks.filter(x => fills.map(f => f.price).includes(x[0].toString()));
-            const updatedBid = depth?.bids.find(x => x[0] === price);
-            console.log("publish ws depth updates")
-            RedisManager.getInstance().publishMessage(`depth@${market}`, {
-                stream: `depth@${market}`,
-                data: {
-                    a: updatedAsks,
-                    b: updatedBid ? [updatedBid] : [],
-                    e: "depth"
-                }
-            });
-        }
-        if (side === "sell") {
-           const updatedBids = depth?.bids.filter(x => fills.map(f => f.price).includes(x[0].toString()));
-           const updatedAsk = depth?.asks.find(x => x[0] === price);
-           console.log("publish ws depth updates")
-           RedisManager.getInstance().publishMessage(`depth@${market}`, {
-               stream: `depth@${market}`,
-               data: {
-                   a: updatedAsk ? [updatedAsk] : [],
-                   b: updatedBids,
-                   e: "depth"
-               }
-           });
-        }
+        
+        console.log("publish ws depth updates for market:", market);
+        console.log("current depth:", depth);
+        
+        // Send the complete orderbook depth instead of partial updates
+        RedisManager.getInstance().publishMessage(`depth@${market}`, {
+            stream: `depth@${market}`,
+            data: {
+                a: depth?.asks || [],
+                b: depth?.bids || [],
+                e: "depth"
+            }
+        });
     }
 
     updateBalance(userId: string, baseAsset: string, quoteAsset: string, side: "buy" | "sell", fills: Fill[], executedQty: number) {
+        console.log(`Updating balance for user ${userId}, side: ${side}, executedQty: ${executedQty}, fills:`, fills.length);
+        
         if (side === "buy") {
+            // For the buyer (userId): unlock the remaining quote asset and add base asset from fills
+            const buyerBalance = this.balances.get(userId);
+            if (buyerBalance) {
+                // Calculate total cost of all fills
+                let totalFillCost = 0;
+                fills.forEach(fill => {
+                    const fillCost = multiply(fill.qty.toString(), fill.price);
+                    totalFillCost = parseFloat(add(totalFillCost.toString(), fillCost));
+                });
+                
+                // Unlock the remaining quote asset (total locked - total fill cost)
+                const totalLocked = buyerBalance[quoteAsset].locked;
+                const remainingLocked = parseFloat(subtract(totalLocked.toString(), totalFillCost.toString()));
+                buyerBalance[quoteAsset].locked = remainingLocked;
+                buyerBalance[quoteAsset].available = parseFloat(add(buyerBalance[quoteAsset].available.toString(), totalFillCost.toString()));
+                
+                // Add base asset from fills
+                fills.forEach(fill => {
+                    buyerBalance[baseAsset].available = parseFloat(add(buyerBalance[baseAsset].available.toString(), fill.qty.toString()));
+                    console.log(`Buyer balance updated: ${baseAsset} +${fill.qty}, ${quoteAsset} unlocked +${multiply(fill.qty.toString(), fill.price)}`);
+                });
+            }
+
+            // For each seller (fill.otherUserId): remove locked base asset and add quote asset
             fills.forEach(fill => {
-                // Update quote asset balance
-                //@ts-ignore
-                this.balances.get(fill.otherUserId)[quoteAsset].available = this.balances.get(fill.otherUserId)?.[quoteAsset].available + (fill.qty * fill.price);
-
-                //@ts-ignore
-                this.balances.get(userId)[quoteAsset].locked = this.balances.get(userId)?.[quoteAsset].locked - (fill.qty * fill.price);
-
-                // Update base asset balance
-
-                //@ts-ignore
-                this.balances.get(fill.otherUserId)[baseAsset].locked = this.balances.get(fill.otherUserId)?.[baseAsset].locked - fill.qty;
-
-                //@ts-ignore
-                this.balances.get(userId)[baseAsset].available = this.balances.get(userId)?.[baseAsset].available + fill.qty;
-
+                const sellerBalance = this.balances.get(fill.otherUserId);
+                if (sellerBalance) {
+                    const fillCost = multiply(fill.qty.toString(), fill.price);
+                    sellerBalance[baseAsset].locked = parseFloat(subtract(sellerBalance[baseAsset].locked.toString(), fill.qty.toString()));
+                    sellerBalance[quoteAsset].available = parseFloat(add(sellerBalance[quoteAsset].available.toString(), fillCost));
+                    console.log(`Seller balance updated: ${baseAsset} locked -${fill.qty}, ${quoteAsset} +${fillCost}`);
+                }
             });
             
         } else {
+            // For the seller (userId): remove locked base asset and add quote asset from fills
+            const sellerBalance = this.balances.get(userId);
+            if (sellerBalance) {
+                // Calculate total base asset sold
+                let totalBaseSold = 0;
+                fills.forEach(fill => {
+                    totalBaseSold = parseFloat(add(totalBaseSold.toString(), fill.qty.toString()));
+                });
+                
+                // Remove locked base asset
+                sellerBalance[baseAsset].locked = parseFloat(subtract(sellerBalance[baseAsset].locked.toString(), totalBaseSold.toString()));
+                
+                // Add quote asset from fills
+                fills.forEach(fill => {
+                    const fillCost = multiply(fill.qty.toString(), fill.price);
+                    sellerBalance[quoteAsset].available = parseFloat(add(sellerBalance[quoteAsset].available.toString(), fillCost));
+                    console.log(`Seller balance updated: ${baseAsset} locked -${fill.qty}, ${quoteAsset} +${fillCost}`);
+                });
+            }
+
+            // For each buyer (fill.otherUserId): remove locked quote asset and add base asset
             fills.forEach(fill => {
-                // Update quote asset balance
-                //@ts-ignore
-                this.balances.get(fill.otherUserId)[quoteAsset].locked = this.balances.get(fill.otherUserId)?.[quoteAsset].locked - (fill.qty * fill.price);
-
-                //@ts-ignore
-                this.balances.get(userId)[quoteAsset].available = this.balances.get(userId)?.[quoteAsset].available + (fill.qty * fill.price);
-
-                // Update base asset balance
-
-                //@ts-ignore
-                this.balances.get(fill.otherUserId)[baseAsset].available = this.balances.get(fill.otherUserId)?.[baseAsset].available + fill.qty;
-
-                //@ts-ignore
-                this.balances.get(userId)[baseAsset].locked = this.balances.get(userId)?.[baseAsset].locked - (fill.qty);
-
+                const buyerBalance = this.balances.get(fill.otherUserId);
+                if (buyerBalance) {
+                    const fillCost = multiply(fill.qty.toString(), fill.price);
+                    buyerBalance[quoteAsset].locked = parseFloat(subtract(buyerBalance[quoteAsset].locked.toString(), fillCost));
+                    buyerBalance[baseAsset].available = parseFloat(add(buyerBalance[baseAsset].available.toString(), fill.qty.toString()));
+                    console.log(`Buyer balance updated: ${baseAsset} +${fill.qty}, ${quoteAsset} locked -${fillCost}`);
+                }
+            });
+        }
+        
+        // Log final balance for debugging
+        const finalBalance = this.balances.get(userId);
+        if (finalBalance) {
+            console.log(`Final balance for user ${userId}:`, {
+                [baseAsset]: finalBalance[baseAsset],
+                [quoteAsset]: finalBalance[quoteAsset]
             });
         }
     }
 
     checkAndLockFunds(baseAsset: string, quoteAsset: string, side: "buy" | "sell", userId: string, asset: string, price: string, quantity: string) {
+        let userBalance = this.balances.get(userId);
+        if (!userBalance) {
+            // Initialize user with default balances if they don't exist
+            this.initializeUserBalances(userId);
+            userBalance = this.balances.get(userId);
+        }
+
+        // Ensure userBalance exists after initialization
+        if (!userBalance) {
+            throw new Error("Failed to initialize user balances");
+        }
+
         if (side === "buy") {
-            if ((this.balances.get(userId)?.[quoteAsset]?.available || 0) < Number(quantity) * Number(price)) {
-                throw new Error("Insufficient funds");
+            const totalCost = multiply(quantity, price);
+            const availableBalance = userBalance[quoteAsset]?.available || 0;
+            if (availableBalance < parseFloat(totalCost)) {
+                throw new Error(`Insufficient ${quoteAsset} funds. Available: ${availableBalance}, Required: ${totalCost}`);
             }
-            //@ts-ignore
-            this.balances.get(userId)[quoteAsset].available = this.balances.get(userId)?.[quoteAsset].available - (Number(quantity) * Number(price));
             
-            //@ts-ignore
-            this.balances.get(userId)[quoteAsset].locked = this.balances.get(userId)?.[quoteAsset].locked + (Number(quantity) * Number(price));
+            // Lock the quote asset (USDC) for the buy order
+            userBalance[quoteAsset].available = parseFloat(subtract(availableBalance.toString(), totalCost));
+            userBalance[quoteAsset].locked = parseFloat(add((userBalance[quoteAsset].locked || 0).toString(), totalCost));
         } else {
-            if ((this.balances.get(userId)?.[baseAsset]?.available || 0) < Number(quantity)) {
-                throw new Error("Insufficient funds");
+            const qty = parseFloat(quantity);
+            const availableBalance = userBalance[baseAsset]?.available || 0;
+            if (availableBalance < qty) {
+                throw new Error(`Insufficient ${baseAsset} funds. Available: ${availableBalance}, Required: ${qty}`);
             }
-            //@ts-ignore
-            this.balances.get(userId)[baseAsset].available = this.balances.get(userId)?.[baseAsset].available - (Number(quantity));
             
-            //@ts-ignore
-            this.balances.get(userId)[baseAsset].locked = this.balances.get(userId)?.[baseAsset].locked + Number(quantity);
+            // Lock the base asset (SOL/BTC/ETH) for the sell order
+            userBalance[baseAsset].available = parseFloat(subtract(availableBalance.toString(), qty.toString()));
+            userBalance[baseAsset].locked = parseFloat(add((userBalance[baseAsset].locked || 0).toString(), qty.toString()));
         }
     }
 
@@ -390,43 +454,67 @@ export class Engine {
                 }
             });
         } else {
-            userBalance[BASE_CURRENCY].available += amount;
+            userBalance[BASE_CURRENCY].available = userBalance[BASE_CURRENCY].available + amount;
         }
     }
 
     setBaseBalances() {
-        this.balances.set("1", {
-            [BASE_CURRENCY]: {
-                available: 10000000,
+        // Get all unique assets from existing orderbooks
+        const allAssets = new Set<string>();
+        
+        // Add base currency
+        allAssets.add(BASE_CURRENCY);
+        
+        // Add all assets from orderbooks
+        this.orderbooks.forEach(orderbook => {
+            allAssets.add(orderbook.baseAsset);
+            allAssets.add(orderbook.quoteAsset);
+        });
+        
+        // Create balances for all assets
+        const defaultBalances: UserBalance = {};
+        allAssets.forEach(asset => {
+            defaultBalances[asset] = {
+                available: 1000, // Give more tokens for testing
                 locked: 0
-            },
-            "TATA": {
-                available: 10000000,
-                locked: 0
-            }
+            };
         });
 
-        this.balances.set("2", {
-            [BASE_CURRENCY]: {
-                available: 10000000,
+        this.balances.set("1", JSON.parse(JSON.stringify(defaultBalances)));
+        this.balances.set("2", JSON.parse(JSON.stringify(defaultBalances)));
+        this.balances.set("5", JSON.parse(JSON.stringify(defaultBalances)));
+        
+        console.log(`Initialized base balances with assets:`, Object.keys(defaultBalances));
+    }
+
+    initializeUserBalances(userId: string) {
+        // Get all unique assets from existing orderbooks
+        const allAssets = new Set<string>();
+        
+        // Add base currency
+        allAssets.add(BASE_CURRENCY);
+        
+        // Add all assets from orderbooks
+        this.orderbooks.forEach(orderbook => {
+            allAssets.add(orderbook.baseAsset);
+            allAssets.add(orderbook.quoteAsset);
+        });
+        
+        // Create balances for all assets
+        const defaultBalances: UserBalance = {};
+        allAssets.forEach(asset => {
+            defaultBalances[asset] = {
+                available: 1000, // Give more tokens for testing
                 locked: 0
-            },
-            "TATA": {
-                available: 10000000,
-                locked: 0
-            }
+            };
         });
 
-        this.balances.set("5", {
-            [BASE_CURRENCY]: {
-                available: 10000000,
-                locked: 0
-            },
-            "TATA": {
-                available: 10000000,
-                locked: 0
-            }
-        });
+        this.balances.set(userId, defaultBalances);
+        console.log(`Initialized balances for user ${userId} with assets:`, Object.keys(defaultBalances));
+    }
+
+    getUserBalance(userId: string): UserBalance | undefined {
+        return this.balances.get(userId);
     }
 
 }

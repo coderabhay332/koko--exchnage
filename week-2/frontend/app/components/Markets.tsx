@@ -6,11 +6,55 @@ import { getTickers } from "../utils/httpClient";
 import { useRouter } from "next/navigation";
 
 export const Markets = () => {
-  const [tickers, setTickers] = useState<Ticker[]>();
+  const [tickers, setTickers] = useState<Ticker[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    getTickers().then((m) => setTickers(m));
+    getTickers()
+      .then((data) => {
+        // Ensure data is an array
+        if (Array.isArray(data)) {
+          setTickers(data);
+        } else {
+          setTickers([]);
+        }
+        setLoading(false);
+      })
+      .catch((err) => {
+        console.error('Error fetching tickers:', err);
+        setError('Failed to load market data');
+        setLoading(false);
+      });
   }, []);
+
+  if (loading) {
+    return (
+      <div className="flex flex-col flex-1 max-w-[1280px] w-full">
+        <div className="flex flex-col min-w-[700px] flex-1 w-full">
+          <div className="flex flex-col w-full rounded-lg bg-baseBackgroundL1 px-5 py-3">
+            <div className="flex justify-center items-center py-8">
+              <p className="text-baseTextMedEmphasis">Loading markets...</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (error) {
+    return (
+      <div className="flex flex-col flex-1 max-w-[1280px] w-full">
+        <div className="flex flex-col min-w-[700px] flex-1 w-full">
+          <div className="flex flex-col w-full rounded-lg bg-baseBackgroundL1 px-5 py-3">
+            <div className="flex justify-center items-center py-8">
+              <p className="text-red-500">{error}</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="flex flex-col flex-1 max-w-[1280px] w-full">
@@ -18,7 +62,7 @@ export const Markets = () => {
         <div className="flex flex-col w-full rounded-lg bg-baseBackgroundL1 px-5 py-3">
           <table className="w-full table-auto">
             <MarketHeader />
-            {tickers?.map((m) => <MarketRow market={m} />)}
+            {tickers.map((m, index) => <MarketRow key={m.symbol || index} market={m} />)}
           </table>
         </div>
       </div>
@@ -110,9 +154,9 @@ function MarketHeader() {
                 viewBox="0 0 24 24"
                 fill="none"
                 stroke="currentColor"
-                stroke-width="2"
-                stroke-linecap="round"
-                stroke-linejoin="round"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
                 className="lucide lucide-arrow-down h-4 w-4"
               >
                 <path d="M12 5v14"></path>

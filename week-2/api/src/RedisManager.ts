@@ -9,9 +9,11 @@ export class RedisManager {
     private static instance: RedisManager;
 
     private constructor() {
-        this.client = createClient();
+        const redisUrl = process.env.NODE_ENV === 'production' ? 'redis://localhost:6379' : 'redis://localhost:6379';
+        console.log(redisUrl);
+        this.client = createClient({ url: redisUrl });
         this.client.connect();
-        this.publisher = createClient();
+        this.publisher = createClient({ url: redisUrl });
         this.publisher.connect();
     }
 

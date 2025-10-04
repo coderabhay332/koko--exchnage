@@ -1,19 +1,25 @@
 import { Client } from 'pg'; 
-
-const client = new Client({
-    user: 'your_user',
-    host: 'localhost',
-    database: 'my_database',
-    password: 'your_password',
-    port: 5432,
+import { PrismaClient } from '@prisma/client';
+import dotenv from 'dotenv';
+export const client = new PrismaClient({
+    datasourceUrl: process.env.POSTGRESS_URL || '',
 });
-client.connect();
+client.$connect();
+dotenv.config();
 
+export const pgClient = new Client({
+    user: process.env.POSTGRESS_USERNAME,
+    host: process.env.POSTGRESS_HOST,
+    database: process.env.POSTGRESS_DATABASE_NAME,
+    password: process.env.POSTGRESS_PASSWORD,
+    port: process.env.POSTGRESS_PORT ? Number(process.env.POSTGRESS_PORT) : 33173,
+});
+pgClient.connect();
 async function refreshViews() {
 
-    await client.query('REFRESH MATERIALIZED VIEW klines_1m');
-    await client.query('REFRESH MATERIALIZED VIEW klines_1h');
-    await client.query('REFRESH MATERIALIZED VIEW klines_1w');
+    await pgClient.query('REFRESH MATERIALIZED VIEW klines_1m');
+    await pgClient.query('REFRESH MATERIALIZED VIEW klines_1h');
+    await pgClient.query('REFRESH MATERIALIZED VIEW klines_1w');
 
     console.log("Materialized views refreshed successfully");
 }

@@ -3,17 +3,32 @@ import { Router } from "express";
 import { RedisManager } from "../RedisManager";
 
 const pgClient = new Client({
-    user: 'your_user',
-    host: 'localhost',
-    database: 'my_database',
-    password: 'your_password',
-    port: 5432,
+    user: process.env.PGUSER || 'postgres',
+    host: process.env.PGHOST || 'localhost',
+    database: process.env.PGDATABASE || 'my_database',
+    password: process.env.PGPASSWORD || 'password',
+    port: process.env.PGPORT ? Number(process.env.PGPORT) : 5432,
 });
-pgClient.connect();
+let isPgConnected = false;
+async function ensurePgConnected() {
+    if (isPgConnected) return;
+    try {
+        await pgClient.connect();
+        isPgConnected = true;
+    } catch (err) {
+        // Defer connection errors to request time without crashing server
+        throw err;
+    }
+}
 
 export const klineRouter = Router();
 
 klineRouter.get("/", async (req, res) => {
+    try {
+        await ensurePgConnected();
+    } catch (err) {
+        return res.status(503).json({ message: "Database unavailable", error: (err as Error).message });
+    }
     const { market, interval, startTime, endTime } = req.query;
 
     let query;

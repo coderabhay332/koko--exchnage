@@ -23,7 +23,7 @@ export class User {
         this.subscriptions = this.subscriptions.filter(s => s !== subscription);
     }
 
-    emit(message: OutgoingMessage) {
+    emit(message: any) {
         this.ws.send(JSON.stringify(message));
     }
 

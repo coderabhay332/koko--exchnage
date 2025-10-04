@@ -1,5 +1,12 @@
 import { Order } from "../trade/Orderbook";
 
+interface UserBalance {
+    [key: string]: {
+        available: number;
+        locked: number;
+    }
+}
+
 export const CREATE_ORDER = "CREATE_ORDER";
 export const CANCEL_ORDER = "CANCEL_ORDER";
 export const ON_RAMP = "ON_RAMP";
@@ -33,4 +40,7 @@ export type MessageToApi = {
 } | {
     type: "OPEN_ORDERS",
     payload: Order[]
+} | {
+    type: "BALANCE",
+    payload: UserBalance
 }
